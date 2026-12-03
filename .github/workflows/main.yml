@@ -7,6 +7,45 @@ jobs:
       - uses: actions/checkout@v4
       - run: unzip -q style-bot-android*.zip
       - run: sed -i '67s/(this)/(this@MainActivity)/g' style-bot-android/app/src/main/java/com/example/stylebot/MainActivity.kt
+      - name: Switch to Gemini
+        run: |
+          cat > style-bot-android/app/src/main/java/com/example/stylebot/ClaudeClient.kt <<'EOF'
+          package com.example.stylebot
+
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import okhttp3.RequestBody.Companion.toRequestBody
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.util.concurrent.TimeUnit
+
+          object ClaudeClient {
+              private const val MODEL = "gemini-flash-latest"
+              private val http = OkHttpClient.Builder().callTimeout(30, TimeUnit.SECONDS).build()
+
+              fun reply(apiKey: String, system: String, incoming: String): String? {
+                  fun parts(t: String) = JSONArray().put(JSONObject().put("text", t))
+                  val body = JSONObject()
+                      .put("systemInstruction", JSONObject().put("parts", parts(system)))
+                      .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts(incoming))))
+                      .put("generationConfig", JSONObject().put("maxOutputTokens", 1000))
+                      .toString().toRequestBody("application/json".toMediaType())
+                  val req = Request.Builder()
+                      .url("https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent")
+                      .header("x-goog-api-key", apiKey)
+                      .post(body).build()
+                  return try {
+                      http.newCall(req).execute().use { r ->
+                          if (!r.isSuccessful) return null
+                          JSONObject(r.body!!.string()).getJSONArray("candidates").getJSONObject(0)
+                              .getJSONObject("content").getJSONArray("parts").getJSONObject(0)
+                              .getString("text").trim()
+                      }
+                  } catch (e: Exception) { null }
+              }
+          }
+          EOF
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
