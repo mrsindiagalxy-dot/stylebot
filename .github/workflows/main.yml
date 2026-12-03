@@ -6,6 +6,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: unzip -q style-bot-android*.zip
+      - run: sed -i '67s/(this)/(this@MainActivity)/g' style-bot-android/app/src/main/java/com/example/stylebot/MainActivity.kt
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
