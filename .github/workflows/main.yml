@@ -6,21 +6,43 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: unzip -q style-bot-android*.zip
-      - run: sed -i '67s/(this)/(this@MainActivity)/g' style-bot-android/app/src/main/java/com/example/stylebot/MainActivity.kt
       - run: sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|&\n    <uses-permission android:name="android.permission.WAKE_LOCK" />|' style-bot-android/app/src/main/AndroidManifest.xml
-      - name: Style notes
+      - name: Notes, debug log, Gemini client
         run: |
-          cat > style-bot-android/app/src/main/java/com/example/stylebot/StyleNotes.kt <<'EOF'
+          D=style-bot-android/app/src/main/java/com/example/stylebot
+          cat > $D/StyleNotes.kt <<'EOF'
           package com.example.stylebot
 
           object StyleNotes {
-              const val TEXT = """IMPORTANT: Always reply in Hinglish, meaning Hindi written in English (Roman) letters. Never use Devanagari script. Only reply in plain English if the other person writes fully in English. Style: short casual replies, mostly lowercase, sometimes a 😂. Examples of real replies: "haan bhai aa raha hu", "ok done", "kal baat karte hai", "arre mast hai yaar"."""
+              const val TEXT = """IMPORTANT: Always reply in Hinglish, meaning Hindi written in English (Roman) letters. Never use Devanagari script. Only reply in plain English if the other person writes fully in English. Style: short casual replies, mostly lowercase, sometimes a 😂. Examples of real replies: "haan bhai aa raha hu", "ok done", "kal baat karte hai", "arre mast hai yaar". """
           }
           EOF
-          sed -i 's|return "You reply to chat|return "${StyleNotes.TEXT} You reply to chat|' style-bot-android/app/src/main/java/com/example/stylebot/StyleEngine.kt
-      - name: Gemini client
-        run: |
-          cat > style-bot-android/app/src/main/java/com/example/stylebot/ClaudeClient.kt <<'EOF'
+          sed -i 's|return "You reply to chat|return "${StyleNotes.TEXT} You reply to chat|' $D/StyleEngine.kt
+          cat > $D/Debug.kt <<'EOF'
+          package com.example.stylebot
+
+          import android.content.Context
+          import java.io.File
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          object Debug {
+              fun log(ctx: Context, m: String) {
+                  try {
+                      val f = File(ctx.filesDir, "log.txt")
+                      val old = if (f.exists()) f.readLines() else emptyList()
+                      val t = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+                      f.writeText((old.takeLast(40) + "$t $m").joinToString("\n"))
+                  } catch (_: Exception) {}
+              }
+              fun read(ctx: Context): String {
+                  val f = File(ctx.filesDir, "log.txt")
+                  return if (f.exists()) f.readLines().takeLast(15).reversed().joinToString("\n") else "(empty)"
+              }
+          }
+          EOF
+          cat > $D/ClaudeClient.kt <<'EOF'
           package com.example.stylebot
 
           import okhttp3.MediaType.Companion.toMediaType
@@ -33,6 +55,7 @@ jobs:
 
           object ClaudeClient {
               private const val MODEL = "gemini-flash-latest"
+              @Volatile var lastError = ""
               private val http = OkHttpClient.Builder().callTimeout(30, TimeUnit.SECONDS).build()
 
               fun reply(apiKey: String, system: String, incoming: String): String? {
@@ -48,18 +71,17 @@ jobs:
                       .post(body).build()
                   return try {
                       http.newCall(req).execute().use { r ->
-                          if (!r.isSuccessful) return null
-                          JSONObject(r.body!!.string()).getJSONArray("candidates").getJSONObject(0)
+                          val txt = r.body!!.string()
+                          if (!r.isSuccessful) { lastError = "HTTP " + r.code + ": " + txt.take(300); return null }
+                          JSONObject(txt).getJSONArray("candidates").getJSONObject(0)
                               .getJSONObject("content").getJSONArray("parts").getJSONObject(0)
                               .getString("text").trim()
                       }
-                  } catch (e: Exception) { null }
+                  } catch (e: Exception) { lastError = e.toString(); null }
               }
           }
           EOF
-      - name: Background-safe listener
-        run: |
-          cat > style-bot-android/app/src/main/java/com/example/stylebot/ChatListener.kt <<'EOF'
+          cat > $D/ChatListener.kt <<'EOF'
           package com.example.stylebot
 
           import android.app.Notification
@@ -88,18 +110,24 @@ jobs:
           class ChatListener : NotificationListenerService() {
               private val exec = Executors.newSingleThreadExecutor()
 
-              override fun onListenerConnected() { StyleEngine.load(this) }
+              override fun onListenerConnected() {
+                  StyleEngine.load(this)
+                  Debug.log(this, "listener connected")
+              }
 
               override fun onListenerDisconnected() {
+                  Debug.log(this, "listener disconnected")
                   requestRebind(ComponentName(this, ChatListener::class.java))
               }
 
               override fun onNotificationPosted(sbn: StatusBarNotification) {
+                  Debug.log(this, "notif from " + sbn.packageName)
                   if (sbn.packageName != CHAT_PKG) return
                   val n = sbn.notification
-                  if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
+                  if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) { Debug.log(this, "skip: summary"); return }
 
-                  val action = n.actions?.firstOrNull { a -> a.remoteInputs?.isNotEmpty() == true } ?: return
+                  val action = n.actions?.firstOrNull { a -> a.remoteInputs?.isNotEmpty() == true }
+                  if (action == null) { Debug.log(this, "skip: no Reply button"); return }
                   val input = action.remoteInputs.first()
 
                   val extras = n.extras
@@ -107,14 +135,15 @@ jobs:
                   val incoming = msgs?.lastOrNull()?.let { (it as Bundle).getCharSequence("text") }
                       ?: extras.getCharSequence(Notification.EXTRA_TEXT)
                   val text = incoming?.toString()?.trim().orEmpty()
-                  if (text.isEmpty()) return
+                  if (text.isEmpty()) { Debug.log(this, "skip: empty text"); return }
 
                   val isGroup = extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)
                   val prefs = Prefs.get(this)
                   val key = prefs.getString("api_key", "").orEmpty()
-                  if (key.isEmpty()) return
+                  if (key.isEmpty()) { Debug.log(this, "skip: no API key saved"); return }
                   val owner = prefs.getString("name", "me").orEmpty().ifEmpty { "me" }
                   val auto = prefs.getBoolean("auto", false)
+                  Debug.log(this, "got message, group=" + isGroup + " auto=" + auto)
 
                   val wl = getSystemService(PowerManager::class.java)
                       .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "stylebot:reply")
@@ -122,9 +151,10 @@ jobs:
                   exec.execute {
                       try {
                           val system = StyleEngine.systemPrompt(owner, StyleEngine.pick(text))
-                          val reply = ClaudeClient.reply(key, system, text) ?: return@execute
-                          if (auto && !isGroup) send(this, action, input, reply)
-                          else suggest(sbn.id, text, Pending(action, input, reply))
+                          val reply = ClaudeClient.reply(key, system, text)
+                          if (reply == null) { Debug.log(this, "AI failed: " + ClaudeClient.lastError); return@execute }
+                          if (auto && !isGroup) { send(this, action, input, reply); Debug.log(this, "auto-sent") }
+                          else { suggest(sbn.id, text, Pending(action, input, reply)); Debug.log(this, "suggestion posted") }
                       } finally { if (wl.isHeld) wl.release() }
                   }
               }
@@ -153,6 +183,103 @@ jobs:
               val results = Bundle().apply { putCharSequence(input.resultKey, reply) }
               RemoteInput.addResultsToIntent(arrayOf(input), intent, results)
               try { action.actionIntent.send(ctx, 0, intent) } catch (_: PendingIntent.CanceledException) {}
+          }
+          EOF
+          cat > $D/MainActivity.kt <<'EOF'
+          package com.example.stylebot
+
+          import android.Manifest
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.text.input.PasswordVisualTransformation
+          import androidx.compose.ui.unit.dp
+          import kotlin.concurrent.thread
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (Build.VERSION.SDK_INT >= 33)
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  setContent { MaterialTheme { Screen() } }
+              }
+
+              @Composable
+              fun Screen() {
+                  val act = this@MainActivity
+                  val prefs = remember { Prefs.get(act) }
+                  var apiKey by remember { mutableStateOf(prefs.getString("api_key", "") ?: "") }
+                  var name by remember { mutableStateOf(prefs.getString("name", "") ?: "") }
+                  var email by remember { mutableStateOf(prefs.getString("email", "") ?: "") }
+                  var auto by remember { mutableStateOf(prefs.getBoolean("auto", false)) }
+                  var count by remember { mutableStateOf(StyleEngine.load(act)) }
+                  var status by remember { mutableStateOf("") }
+                  var testResult by remember { mutableStateOf("") }
+                  var logText by remember { mutableStateOf(Debug.read(act)) }
+
+                  fun save() = prefs.edit().putString("api_key", apiKey.trim()).putString("name", name.trim())
+                      .putString("email", email.trim()).putBoolean("auto", auto).apply()
+
+                  val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+                      if (uri == null) return@rememberLauncherForActivityResult
+                      save(); status = "Importing..."
+                      thread {
+                          val result = try {
+                              act.contentResolver.openInputStream(uri)!!.use { Importer.importZip(act, it, email.trim()) }
+                                  .let { "Added " + it + " examples" }
+                          } catch (e: Exception) { "Import failed: " + e.message }
+                          act.runOnUiThread { count = StyleEngine.load(act); status = result }
+                      }
+                  }
+
+                  Column(Modifier.padding(20.dp).fillMaxSize().verticalScroll(rememberScrollState()),
+                      verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                      Text("StyleBot", style = MaterialTheme.typography.headlineMedium)
+                      OutlinedTextField(apiKey, { apiKey = it }, label = { Text("1. API key (Gemini)") },
+                          visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+                      OutlinedTextField(name, { name = it }, label = { Text("2. Your name") }, modifier = Modifier.fillMaxWidth())
+                      OutlinedTextField(email, { email = it }, label = { Text("3. Your Google Chat email (only for import)") }, modifier = Modifier.fillMaxWidth())
+                      Button({ picker.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*")) },
+                          Modifier.fillMaxWidth()) { Text("4. Import Takeout .zip, optional (" + count + ")") }
+                      if (status.isNotEmpty()) Text(status)
+                      Button({ act.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) },
+                          Modifier.fillMaxWidth()) { Text("5. Allow notification access") }
+                      Row {
+                          Column(Modifier.weight(1f)) {
+                              Text("Auto-send in 1:1 chats")
+                              Text("Off = you tap Send on a suggestion", style = MaterialTheme.typography.bodySmall)
+                          }
+                          Switch(auto, { auto = it })
+                      }
+                      Button({ save(); status = "Saved" }, Modifier.fillMaxWidth()) { Text("6. Save") }
+
+                      Divider()
+                      Text("Check that it works", style = MaterialTheme.typography.titleMedium)
+                      Button({
+                          save(); testResult = "Testing..."
+                          thread {
+                              val r = ClaudeClient.reply(apiKey.trim(), StyleNotes.TEXT, "kya kar raha hai?")
+                              val out = r ?: ("FAILED: " + ClaudeClient.lastError)
+                              act.runOnUiThread { testResult = out }
+                          }
+                      }, Modifier.fillMaxWidth()) { Text("TEST my key") }
+                      if (testResult.isNotEmpty()) Text(testResult)
+                      OutlinedButton({ logText = Debug.read(act) }, Modifier.fillMaxWidth()) { Text("Refresh log") }
+                      Text(logText, style = MaterialTheme.typography.bodySmall)
+                  }
+              }
           }
           EOF
       - uses: actions/setup-java@v4
