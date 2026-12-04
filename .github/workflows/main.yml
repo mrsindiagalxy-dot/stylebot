@@ -7,7 +7,18 @@ jobs:
       - uses: actions/checkout@v4
       - run: unzip -q style-bot-android*.zip
       - run: sed -i '67s/(this)/(this@MainActivity)/g' style-bot-android/app/src/main/java/com/example/stylebot/MainActivity.kt
-      - name: Switch to Gemini
+      - run: sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|&\n    <uses-permission android:name="android.permission.WAKE_LOCK" />|' style-bot-android/app/src/main/AndroidManifest.xml
+      - name: Style notes
+        run: |
+          cat > style-bot-android/app/src/main/java/com/example/stylebot/StyleNotes.kt <<'EOF'
+          package com.example.stylebot
+
+          object StyleNotes {
+              const val TEXT = """IMPORTANT: Always reply in Hinglish, meaning Hindi written in English (Roman) letters. Never use Devanagari script. Only reply in plain English if the other person writes fully in English. Style: short casual replies, mostly lowercase, sometimes a 😂. Examples of real replies: "haan bhai aa raha hu", "ok done", "kal baat karte hai", "arre mast hai yaar"."""
+          }
+          EOF
+          sed -i 's|return "You reply to chat|return "${StyleNotes.TEXT} You reply to chat|' style-bot-android/app/src/main/java/com/example/stylebot/StyleEngine.kt
+      - name: Gemini client
         run: |
           cat > style-bot-android/app/src/main/java/com/example/stylebot/ClaudeClient.kt <<'EOF'
           package com.example.stylebot
@@ -44,6 +55,104 @@ jobs:
                       }
                   } catch (e: Exception) { null }
               }
+          }
+          EOF
+      - name: Background-safe listener
+        run: |
+          cat > style-bot-android/app/src/main/java/com/example/stylebot/ChatListener.kt <<'EOF'
+          package com.example.stylebot
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.RemoteInput
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Bundle
+          import android.os.PowerManager
+          import android.service.notification.NotificationListenerService
+          import android.service.notification.StatusBarNotification
+          import androidx.core.app.NotificationCompat
+          import java.util.concurrent.ConcurrentHashMap
+          import java.util.concurrent.Executors
+
+          private const val CHAT_PKG = "com.google.android.apps.dynamite"
+          private const val CHANNEL = "suggestions"
+
+          class Pending(val action: Notification.Action, val input: RemoteInput, val reply: String)
+
+          object PendingStore { val map = ConcurrentHashMap<Int, Pending>() }
+
+          class ChatListener : NotificationListenerService() {
+              private val exec = Executors.newSingleThreadExecutor()
+
+              override fun onListenerConnected() { StyleEngine.load(this) }
+
+              override fun onListenerDisconnected() {
+                  requestRebind(ComponentName(this, ChatListener::class.java))
+              }
+
+              override fun onNotificationPosted(sbn: StatusBarNotification) {
+                  if (sbn.packageName != CHAT_PKG) return
+                  val n = sbn.notification
+                  if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
+
+                  val action = n.actions?.firstOrNull { a -> a.remoteInputs?.isNotEmpty() == true } ?: return
+                  val input = action.remoteInputs.first()
+
+                  val extras = n.extras
+                  val msgs = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+                  val incoming = msgs?.lastOrNull()?.let { (it as Bundle).getCharSequence("text") }
+                      ?: extras.getCharSequence(Notification.EXTRA_TEXT)
+                  val text = incoming?.toString()?.trim().orEmpty()
+                  if (text.isEmpty()) return
+
+                  val isGroup = extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)
+                  val prefs = Prefs.get(this)
+                  val key = prefs.getString("api_key", "").orEmpty()
+                  if (key.isEmpty()) return
+                  val owner = prefs.getString("name", "me").orEmpty().ifEmpty { "me" }
+                  val auto = prefs.getBoolean("auto", false)
+
+                  val wl = getSystemService(PowerManager::class.java)
+                      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "stylebot:reply")
+                  wl.acquire(60_000L)
+                  exec.execute {
+                      try {
+                          val system = StyleEngine.systemPrompt(owner, StyleEngine.pick(text))
+                          val reply = ClaudeClient.reply(key, system, text) ?: return@execute
+                          if (auto && !isGroup) send(this, action, input, reply)
+                          else suggest(sbn.id, text, Pending(action, input, reply))
+                      } finally { if (wl.isHeld) wl.release() }
+                  }
+              }
+
+              private fun suggest(id: Int, incoming: String, p: Pending) {
+                  PendingStore.map[id] = p
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL, "Reply suggestions", NotificationManager.IMPORTANCE_HIGH))
+                  val send = PendingIntent.getBroadcast(
+                      this, id, Intent(this, SendReceiver::class.java).putExtra("id", id),
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                  val notif = NotificationCompat.Builder(this, CHANNEL)
+                      .setSmallIcon(android.R.drawable.ic_dialog_email)
+                      .setContentTitle("Suggested reply")
+                      .setContentText(p.reply)
+                      .setStyle(NotificationCompat.BigTextStyle().bigText(incoming + "\n\n-> " + p.reply))
+                      .addAction(0, "Send", send)
+                      .setAutoCancel(true).build()
+                  nm.notify(100000 + id, notif)
+              }
+          }
+
+          fun send(ctx: Context, action: Notification.Action, input: RemoteInput, reply: String) {
+              val intent = Intent()
+              val results = Bundle().apply { putCharSequence(input.resultKey, reply) }
+              RemoteInput.addResultsToIntent(arrayOf(input), intent, results)
+              try { action.actionIntent.send(ctx, 0, intent) } catch (_: PendingIntent.CanceledException) {}
           }
           EOF
       - uses: actions/setup-java@v4
